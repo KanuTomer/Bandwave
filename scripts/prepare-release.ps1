@@ -70,4 +70,5 @@ if(Test-Path -LiteralPath $taskOutput){Remove-Item -LiteralPath $taskOutput}
 [IO.Compression.ZipFile]::CreateFromDirectory($taskStage,$taskOutput,[IO.Compression.CompressionLevel]::Optimal,$false)
 ((Get-FileHash -LiteralPath $taskOutput -Algorithm SHA256).Hash+'  '+[IO.Path]::GetFileName($taskOutput)) | Set-Content -LiteralPath ($taskOutput+'.sha256') -Encoding ascii
 Write-Output "Release ZIP: $taskOutput"
-Write-Output "Verified stage: $taskStage"
+# Both working folders are inside the ZIP and the setup now. Left behind, each build added about 100 MB.
+Remove-Item -LiteralPath $taskStage,$taskPayload -Recurse -Force

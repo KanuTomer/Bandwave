@@ -175,11 +175,11 @@ struct Model {
     // Reorders the library. The selection stays on the same EQ.
     void move(size_t from, size_t to) {
         if (from >= profiles.size() || to >= profiles.size() || from == to) return;
-        const std::wstring name = current().name;
+        const unsigned chosen = current().id; // by id: two EQs may share a name
         Profile item = std::move(profiles[from]);
         profiles.erase(profiles.begin() + static_cast<std::ptrdiff_t>(from));
         profiles.insert(profiles.begin() + static_cast<std::ptrdiff_t>(to), std::move(item));
-        for (size_t i = 0; i < profiles.size(); ++i) if (profiles[i].name == name) selected = i;
+        if (auto found = find(chosen)) selected = *found;
     }
     // The touch control has to move between at least two noise modes.
     bool toggle_cycle(size_t index) {

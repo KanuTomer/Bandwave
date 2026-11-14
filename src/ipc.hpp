@@ -23,7 +23,8 @@
 //               {"type":"command","id":n,"address":"AA:..","generation":g,"op":"...", ...}
 //               {"type":"library","address":"AA:..","library":{...}}   validated, then saved
 // A command or library for an address that isn't a paired, supported device is refused, and so is
-// a command built against an earlier connection of that device.#include <cstdint>
+// a command built against an earlier connection of that device.
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
