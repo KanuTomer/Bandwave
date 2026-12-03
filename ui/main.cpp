@@ -2225,21 +2225,20 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         Grid row;
         const bool headphones = d.form == L"headphones";
         const std::vector<int> order = headphones ? std::vector<int>{0} : std::vector<int>{0, 2, 1}; // left, case, right
-        // As on the device screen, the earbuds' columns are wider than the case's, so "Not connected" fits.
+        // As on the device screen, the earbuds' columns are wider than the case's.
         for (size_t i = 0; i < order.size(); ++i) { ColumnDefinition c; c.Width(i == 1 ? GridLengthHelper::FromPixels(56) : GridLengthHelper::FromValueAndType(1, GridUnitType::Star)); row.ColumnDefinitions().Append(c); }
         for (size_t i = 0; i < order.size(); ++i) {
             const int slot = order[i], value = d.batteries[static_cast<size_t>(slot)];
             const bool known = value > 0 && value <= 100, bud = slot != 2, away = d.connected && d.ready && bud && !headphones && !known;
             StackPanel cell; cell.Spacing(3); cell.HorizontalAlignment(HorizontalAlignment::Center);
             TextBlock number; number.HorizontalAlignment(HorizontalAlignment::Center);
-            if (away) { number.Text(L"Not connected"); number.FontSize(12); number.Height(32); number.Padding(ThicknessHelper::FromLengths(0, 9, 0, 0)); number.Foreground(theme_brush(L"SoftText")); }
-            else { number.Text(known ? std::to_wstring(value) : L"—"); number.FontFamily(FontFamily(L"Segoe UI Variable Display")); number.FontWeight(Windows::UI::Text::FontWeights::Light()); number.FontSize(28); number.Height(32); }
+            { number.Text(known ? std::to_wstring(value) : L"—"); number.FontFamily(FontFamily(L"Segoe UI Variable Display")); number.FontWeight(Windows::UI::Text::FontWeights::Light()); number.FontSize(28); number.Height(32); }
             Grid bar; bar.Width(52); bar.Height(3); bar.HorizontalAlignment(HorizontalAlignment::Center);
             Border track; track.Background(brush(0xFFFFFF, .2)); track.CornerRadius(CornerRadiusHelper::FromUniformRadius(1.5));
             Border level; level.Width(known ? 52.0 * value / 100 : 0); level.HorizontalAlignment(HorizontalAlignment::Left); level.Background(brush(0xF2F2F2)); level.CornerRadius(CornerRadiusHelper::FromUniformRadius(1.5));
             bar.Children().Append(track); bar.Children().Append(level);
             cell.Children().Append(number); cell.Children().Append(bar);
-            if (!headphones) cell.Children().Append(battery_icon(slot == 0 ? 0 : slot == 2 ? 1 : 2, .75));
+            if (!headphones) cell.Children().Append(battery_icon(slot == 0 ? 0 : slot == 2 ? 1 : 2, away ? .4 : .75)); // an earbud that isn't connected: a dash and a dimmed glyph (0.10.6)
             static constexpr const wchar_t* names[]{L"Left earbud", L"Right earbud", L"Case"};
             Automation::AutomationProperties::SetName(cell, std::wstring(headphones ? L"Battery" : names[slot]) + (known ? L" " + std::to_wstring(value) + L" percent" : away ? L", not connected" : L", unknown"));
             Grid::SetColumn(cell, static_cast<int>(i)); row.Children().Append(cell);
@@ -2713,7 +2712,14 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         if (model.selected >= model.profiles.size()) return {pushed_key, [] {}};
         auto const& p = model.current();
         if (p.factory) { auto preset = static_cast<int>(p.preset); return {"p:" + std::to_string(preset), [this, preset] { send_command(L"preset", preset); }}; }
-        auto c = p.saved; return {curve_key(c), [this, c] { send_command(L"apply", 0, c); }};
+        auto c = p.saved;
+        // An EQ kept in Custom 1 or 2 plays from its slot once the slot holds it, leaving Manual as it is (0.10.6).
+        // A slot this session hasn't written yet is trusted to hold its EQ unless a write is due.
+        const bool writing = keep_dirty || (keep_timer && keep_timer.IsRunning()) || (library_timer && library_timer.IsRunning());
+        if (const int k = model.kept_slot(model.selected); k >= 0 && !keep_inflight[k] && (written_slots[k] ? *written_slots[k] == c : !writing)) {
+            const int slot = MDR_USER_1 + k; return {"p:" + std::to_string(slot), [this, slot] { send_command(L"preset", slot); }};
+        }
+        return {curve_key(c), [this, c] { send_command(L"apply", 0, c); }};
     }
     void push_heard() { if (link && owner_ready && heard().first != pushed_key && push_timer && !push_timer.IsRunning()) push_timer.Start(); }
     uint64_t last_push = 0;
@@ -2772,7 +2778,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
     void confirm_keeps(bool connected, bool settled) {
         if (keep_inflight[0] || keep_inflight[1]) {
             if (!connected) { for (size_t k = 0; k < 2; ++k) if (keep_inflight[k]) { written_slots[k].reset(); keep_inflight[k] = false; keep_dirty = true; } }
-            else if (settled && GetTickCount64() - keep_sent > 300) keep_inflight = {}; // not a report from before the write was asked for
+            else if (settled && GetTickCount64() - keep_sent > 300) { keep_inflight = {}; push_heard(); } // not a report from before the write was asked for; a kept EQ now plays from its slot
         }
         if (keep_dirty && owner_ready && owner_library && keep_timer) { keep_dirty = false; keep_timer.Stop(); keep_timer.Start(); }
     }
@@ -2825,10 +2831,10 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         const bool bud = name != std::wstring(L"BatteryCase");
         const bool away = connected && bud && !known;
         auto text = get<TextBlock>((std::wstring(name) + L"Text").c_str());
-        text.Text(known ? std::to_wstring(percent) : away ? L"Not connected" : L"—");
-        text.FontSize(away ? 12 : 32);
+        text.Text(known ? std::to_wstring(percent) : L"—"); // an earbud that isn't connected shows a dash, dimmed below (0.10.6)
+        text.FontSize(32);
         text.Height(43); text.TextAlignment(TextAlignment::Center); text.VerticalAlignment(VerticalAlignment::Center);
-        text.Padding(ThicknessHelper::FromLengths(0, away ? 14 : 0, 0, 0));
+        text.Padding(ThicknessHelper::FromLengths(0, 0, 0, 0));
         get<FrameworkElement>((std::wstring(name) + L"Bar").c_str()).Width(known ? 72.0 * percent / 100 : 0);
         auto panel = get<FrameworkElement>(name);
         panel.Opacity(known && connected ? 1 : .55); // dimmed readings are the last known ones
@@ -2901,16 +2907,20 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             dusk::Curve playing{};
             if (bands.Size() == 5) for (uint32_t b = 0; b < 5; ++b) playing[b] = static_cast<int>(bands.GetNumberAt(b));
             playing[5] = static_cast<int>(m.GetNamedNumber(L"bass", 0));
+            // A Custom slot playing shows what it holds; the owner copies a changed slot into its EQ (earbuds win).
+            if ((preset == MDR_USER_1 || preset == MDR_USER_1 + 1) && bands.Size() == 5 && !keep_inflight[preset - MDR_USER_1]) written_slots[preset - MDR_USER_1] = playing;
             std::optional<size_t> match;
             for (size_t i = 0; i < model.profiles.size() && !match; ++i) {
                 auto const& p = model.profiles[i];
-                if (preset == MDR_MANUAL ? (!p.factory && p.saved == playing) : (p.factory && p.preset == preset)) match = i;
+                if (preset == MDR_USER_1 || preset == MDR_USER_1 + 1) { if (model.kept[preset - MDR_USER_1] == p.id) match = i; }
+                else if (preset == MDR_MANUAL ? (!p.factory && p.saved == playing) : (p.factory && p.preset == preset)) match = i;
             }
             pushed_key = preset == MDR_MANUAL ? curve_key(playing) : "p:" + std::to_string(preset);
             if (match && *match != model.selected) { model.select(*match); refresh_tiles(); sync_pills(was_ready); retarget(); }
         }
     }
     static constexpr unsigned MDR_MANUAL = 24; // the earbuds' Manual slot: the app's live EQ
+    static constexpr unsigned MDR_USER_1 = 25; // Custom 1; Custom 2 is 26
 
     // ---------- Updates ----------
     std::optional<earbud::updates::Release> available;

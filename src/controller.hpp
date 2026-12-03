@@ -352,11 +352,15 @@ private:
         check(mdrHeadphonesSetEqualizerPreset(session.headphones,preset),"Select EQ preset");
         session.commit_confirmed([&]{return current_eq(session).preset==preset;});
     }
-    void write_curve(Session& session,const Command& command){
+    // libmdr addresses a band write to the last preset this process sent, not to the one playing, so
+    // after the phone changed the preset a write could land in another slot (0.10.6). The target is
+    // staged with the bands so the write names it.
+    void write_curve(Session& session,uint32_t preset,const Command& command){
+        check(mdrHeadphonesSetEqualizerPreset(session.headphones,preset),"Select EQ preset");
         check(mdrHeadphonesSetEqualizerBands(session.headphones,command.bands.data(),static_cast<uint32_t>(command.bands.size())),"Write EQ bands");
         check(mdrHeadphonesSetEqualizerClearBass(session.headphones,command.bass),"Write Clear Bass");
         // Success is every value reading back as written, not an acknowledged packet.
-        session.commit_confirmed([&]{return current_eq(session).clear_bass==command.bass&&current_bands(session)==command.bands;});
+        session.commit_confirmed([&]{const auto eq=current_eq(session);return eq.preset==preset&&eq.clear_bass==command.bass&&current_bands(session)==command.bands;});
     }
     void write_slots(Session& session,const Command& command,const Snapshot& current){
         if(command.operation==Operation::ReadSlots){
@@ -369,13 +373,13 @@ private:
         if(command.bands.size()!=5||std::any_of(command.bands.begin(),command.bands.end(),[](int v){return v<-10||v>10;})||command.bass<-10||command.bass>10)throw std::runtime_error("EQ values must be five bands and Clear Bass between -10 and +10.");
         if(command.operation==Operation::ApplyProfile){
             if(!advertised(current,MDR_EQ_CUSTOM))throw std::runtime_error("These earbuds don't offer a Manual EQ slot.");
-            select(session,MDR_EQ_CUSTOM);write_curve(session,command);
+            select(session,MDR_EQ_CUSTOM);write_curve(session,MDR_EQ_CUSTOM,command);
             return;
         }
         const auto slot=static_cast<uint32_t>(command.value);
         if((slot!=MDR_EQ_USER_1&&slot!=MDR_EQ_USER_2)||!advertised(current,slot))throw std::runtime_error("That earbud slot isn't available.");
         const auto playing=current_eq(session).preset;
-        try{select(session,slot);write_curve(session,command);read(session);}
+        try{select(session,slot);write_curve(session,slot,command);read(session);}
         catch(...){try{select(session,playing);}catch(...){}throw;} // never leave the listener on the slot being written
         select(session,playing);
     }

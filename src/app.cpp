@@ -83,6 +83,8 @@ struct DeviceState {
     std::filesystem::path folder;
     earbud::Library library;
     bool import_requested{};
+    // Custom 1 and 2 as last read from the earbuds, and as this app last wrote them (Keep on earbuds).
+    std::array<std::optional<std::pair<std::vector<int32_t>,int>>,2> slot_seen,slot_written;
     std::string saved,sent,logged; // last written to disk, sent to the app, and logged: repeats are skipped
     std::unique_ptr<ControlSession> session; // last, so it stops before the rest goes
 };
@@ -259,6 +261,10 @@ public:
     }
     // The app's six main-screen EQs. One is marked when the earbuds are playing it: its Sony
     // preset is selected, or Manual holds exactly its curve.
+    // The EQ held in the Custom slot a device is playing (0 when it's on another preset or the slot is empty).
+    static uint32_t kept_playing(const earbud::Library& library,const Snapshot& s){
+        return s.preset==MDR_EQ_USER_1?library.kept[0]:s.preset==MDR_EQ_USER_2?library.kept[1]:0;
+    }
     std::vector<WidgetEq> widget_eqs(const earbud::Library& library,const Snapshot& s){
         std::vector<WidgetEq> eqs;
         for(auto id:library.main_screen()){
@@ -266,6 +272,7 @@ public:
             bool selected=false;
             if(s.fresh&&s.eq_supported){
                 if(p->kind==earbud::ProfileKind::Sony)selected=s.preset==p->preset;
+                else if(kept_playing(library,s))selected=kept_playing(library,s)==p->id;
                 else if(s.preset==MDR_EQ_CUSTOM&&s.bands.size()==5){selected=s.bass==p->clear_bass;for(size_t b=0;b<5;++b)selected=selected&&s.bands[b]==p->bands[b];}
             }
             eqs.push_back({p->id,winrt::to_string(p->name),selected});
@@ -352,6 +359,7 @@ public:
         if(auto id=suffix_number(verb,L"eq.profile.");id>0){
             auto const* p=library.find(static_cast<uint32_t>(id));if(!p)return; // a removed EQ is never swapped for another
             if(p->kind==earbud::ProfileKind::Sony){if(state.preset!=p->preset)controller->send({Operation::Preset,static_cast<int>(p->preset)});}
+            else if(p->id&&(library.kept[0]==p->id||library.kept[1]==p->id)){const auto slot=library.kept[0]==p->id?MDR_EQ_USER_1:MDR_EQ_USER_2;if(state.preset!=slot)controller->send({Operation::Preset,static_cast<int>(slot)});} // a kept EQ plays from its slot
             else{Command apply{Operation::ApplyProfile};apply.bands.assign(p->bands.begin(),p->bands.end());apply.bass=p->clear_bass;controller->send(std::move(apply));}
             update_widgets();return;
         }
@@ -408,6 +416,7 @@ public:
     // exactly that (a Sony preset, or Manual with that curve), else Sony's own preset name.
     static winrt::hstring playing_eq(DeviceState* d,const Snapshot& s){
         if(!d||!s.eq_supported)return {};
+        if(auto const* kept=d->library.find(kept_playing(d->library,s)))return winrt::hstring(kept->name);
         for(auto& p:d->library.profiles){
             if(p.kind==earbud::ProfileKind::Sony){if(s.preset!=MDR_EQ_CUSTOM&&s.preset==p.preset)return winrt::hstring(p.name);continue;}
             if(s.preset!=MDR_EQ_CUSTOM||s.bands.size()!=5||s.bass!=p.clear_bass)continue;
@@ -514,6 +523,20 @@ public:
                 library.imported=true;dirty=true;
             }else if(!d.import_requested&&d.session->send({Operation::ReadSlots})){d.import_requested=true;}
         }
+        // The earbuds win (0.10.6, owner's call): a Custom slot changed by something else, such as Sony's
+        // phone app, updates the EQ kept there, so the app never plays or shows a curve the slot doesn't hold.
+        // Only a change in what the slot reads counts, so an edit here waiting to be kept is never undone.
+        for(size_t k=0;k<2&&library.imported&&!s.pending;++k){
+            auto curve=s.curves.find(k?MDR_EQ_USER_2:MDR_EQ_USER_1);if(curve==s.curves.end()||curve->second.first.size()!=5)continue;
+            if(d.slot_seen[k]==curve->second)continue;
+            d.slot_seen[k]=curve->second;
+            if(d.slot_written[k]==curve->second)continue; // our own write
+            auto it=std::find_if(library.profiles.begin(),library.profiles.end(),[&](auto& p){return library.kept[k]&&p.id==library.kept[k];});
+            if(it==library.profiles.end())continue;
+            std::array<int,5> bands{};for(size_t b=0;b<5;++b)bands[b]=std::clamp<int>(curve->second.first[b],-10,10);
+            const int bass=std::clamp(curve->second.second,-10,10);
+            if(it->bands!=bands||it->clear_bass!=bass){it->bands=bands;it->clear_bass=bass;it->curve_known=true;dirty=true;}
+        }
         if(dirty&&!earbud::save_library(d.folder,library))diagnostic("Could not save the EQ library.");
     }
     void app_message(const std::string& text){
@@ -580,7 +603,7 @@ public:
         else if(op==L"voice"&&(value==0||value==1))command={Operation::Voice,value};
         else if(op==L"preset"&&value>=0&&value<=255)command={Operation::Preset,value};
         else if(op==L"apply"){command={Operation::ApplyProfile};if(!curve(command)){reply(false);return;}}
-        else if(op==L"keep"&&(value==1||value==2)){command={Operation::KeepSlot,value==1?static_cast<int>(MDR_EQ_USER_1):static_cast<int>(MDR_EQ_USER_2)};if(!curve(command)){reply(false);return;}}
+        else if(op==L"keep"&&(value==1||value==2)){command={Operation::KeepSlot,value==1?static_cast<int>(MDR_EQ_USER_1):static_cast<int>(MDR_EQ_USER_2)};if(!curve(command)){reply(false);return;}target->slot_written[static_cast<size_t>(value-1)]=std::pair{command.bands,command.bass};}
         else if(op==L"setting"){command={Operation::Setting,value};command.key=winrt::to_string(message.GetNamedString(L"key",L""));}
         else if(op==L"power_off")command={Operation::PowerOff};
         else{reply(false);return;}
