@@ -58,6 +58,11 @@ int main() {
         const auto last = m.profiles.size() - 1;
         m.move(m.selected, last);
         CHECK(m.selected == last && m.current().name == chosen); // the selection follows its EQ
+        // Two EQs with one name: the selection stays on the one chosen (it followed the name until 0.10.5).
+        m.select(1); m.duplicate(); m.select(1); m.duplicate(); m.select(2);
+        const auto id = m.current().id;
+        m.move(8, 9);
+        CHECK(m.profiles[2].name == m.profiles[3].name && m.selected == 2 && m.current().id == id);
         m.create();
         m.create();
         CHECK(m.current().name == L"New EQ 2" && m.current().saved == Curve{});

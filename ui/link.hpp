@@ -5,6 +5,7 @@
 #include "../src/ipc.hpp"
 #include <windows.h>
 #include <sddl.h>
+#include <shellapi.h>
 #include <atomic>
 #include <deque>
 #include <functional>
@@ -46,6 +47,11 @@ public:
         SetEvent(wake_);
     }
     bool connected() const { return connected_; }
+    // Gives queued messages a moment to be written: for the last ones before the app closes.
+    void drain(int ms) {
+        for (int waited = 0; waited < ms && connected_; waited += 10) { { std::lock_guard lock(mutex_); if (outbox_.empty()) break; } Sleep(10); }
+        Sleep(30);
+    }
 
 private:
     std::function<void(std::function<void()>)> post_;
@@ -57,12 +63,30 @@ private:
     std::deque<std::string> outbox_;
     std::atomic<bool> connected_{};
 
+    // --attach: the owner starts without opening a window of its own; this app is already up.
+    static void start_owner() {
+        wchar_t module[32768]{};
+        const auto count = GetModuleFileNameW(nullptr, module, 32768);
+        if (!count || count >= 32768) return;
+        std::wstring path(module);
+        path.resize(path.find_last_of(L'\\') + 1);
+        path += L"EarbudControls.exe";
+        if (GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES) ShellExecuteW(nullptr, L"open", path.c_str(), L"--attach", nullptr, SW_SHOWNORMAL);
+    }
     void deliver(ipc::Reader& reader) { while (auto m = reader.next()) post_([this, m = *m] { on_message_(m); }); }
     void run() {
         const auto name = owner_pipe_name();
+        int misses = 0;
         while (WaitForSingleObject(stop_, 0) != WAIT_OBJECT_0) {
             HANDLE pipe = name.empty() ? INVALID_HANDLE_VALUE : CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr);
-            if (pipe == INVALID_HANDLE_VALUE) { if (WaitForSingleObject(stop_, 500) == WAIT_OBJECT_0) return; continue; }
+            if (pipe == INVALID_HANDLE_VALUE) {
+                // The owner normally starts this app. With none answering for 3 seconds (it stopped, or
+                // this app was started on its own), start it; then again every 30 seconds (0.10.5).
+                if (++misses % 60 == 6) start_owner();
+                if (WaitForSingleObject(stop_, 500) == WAIT_OBJECT_0) return;
+                continue;
+            }
+            misses = 0;
             { std::lock_guard lock(mutex_); outbox_.clear(); }
             connected_ = true;
             post_([this] { on_state_(true); });

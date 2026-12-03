@@ -62,8 +62,8 @@ inline const char* preset_name(uint32_t preset) {
 // live slot. KeepSlot writes them to Custom 1 or 2 (value) and returns to the preset that was
 // playing. ReadSlots reads Manual, Custom 1 and Custom 2 into curves for the first-connect import.
 // Setting writes one advertised key from Snapshot::settings; PowerOff turns the earbuds off.
-enum class Operation { Activate, Deactivate, Open, Noise, Ambient, Voice, Preset, Bands, Bass, Reset, Policy, Suspend, LinkUp, LinkDown, ApplyProfile, KeepSlot, ReadSlots, Setting, PowerOff };
-struct Command { Operation operation; int value{}; std::vector<int32_t> bands; int bass{}; uint32_t preset{}; std::string key; };
+enum class Operation { Activate, Deactivate, Open, Noise, Ambient, Voice, Preset, Policy, Suspend, LinkUp, LinkDown, ApplyProfile, KeepSlot, ReadSlots, Setting, PowerOff };
+struct Command { Operation operation; int value{}; std::vector<int32_t> bands; int bass{}; std::string key; };
 
 // One device's controls: its own worker thread, queue, last-known state and release policy.
 class ControlSession {
@@ -96,8 +96,15 @@ public:
             // Quick controls queue behind a write in progress, and only the newest of each is kept,
             // so a fast run of taps ends on the last one instead of being refused.
             const bool queues=command.operation==Operation::Noise||command.operation==Operation::Ambient||command.operation==Operation::Voice||command.operation==Operation::Setting;
-            if(command.operation!=Operation::Open && (!requested_active_ || !state_.ready || (!state_.fresh&&!queues)||(state_.pending&&!queues))) return false;
-            if(command.operation==Operation::Bands || command.operation==Operation::Bass || command.operation==Operation::Ambient || command.operation==Operation::ApplyProfile||queues)
+            // The EQ to play and a write to an earbud slot wait behind a write in progress too (0.10.5):
+            // refused, the app showed one EQ while the earbuds played the one before. Only the
+            // newest EQ to play is kept, and the newest write for each slot.
+            const bool plays=command.operation==Operation::Preset||command.operation==Operation::ApplyProfile;
+            const bool keeps=command.operation==Operation::KeepSlot;
+            if(command.operation!=Operation::Open && (!requested_active_ || !state_.ready || (!state_.fresh&&!queues)||(state_.pending&&!queues&&!plays&&!keeps))) return false;
+            if(plays)std::erase_if(commands_,[](const auto& c){return c.operation==Operation::Preset||c.operation==Operation::ApplyProfile;});
+            else if(keeps)std::erase_if(commands_,[&](const auto& c){return c.operation==Operation::KeepSlot&&c.value==command.value;});
+            else if(queues)
                 std::erase_if(commands_,[&](const auto& c){return c.operation==command.operation&&c.key==command.key;});
             if(commands_.size()>=16) return false;
             commands_.push_back(std::move(command));
@@ -183,7 +190,8 @@ private:
         }
         read_settings(session,next);
         next.checked=std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-        publish([&](Snapshot& state){next.pending=state.pending;state=std::move(next);});
+        // pending and the release setting are set from outside while this read runs: keep the newest.
+        publish([&](Snapshot& state){next.pending=state.pending;next.release_when_hidden=state.release_when_hidden;state=std::move(next);});
     }
     static bool offered(Session& session,MDRFeature feature){return session.feature(feature)==MDR_AVAILABILITY_AVAILABLE;}
     static std::optional<MDRAssignableControl> touch_key(Session& session,MDRAssignableActionKeyLocation location){
@@ -302,9 +310,6 @@ private:
             settle(session,[&]{MDRGeneralSetting now{};return mdrHeadphonesGetGeneralSetting(h,MDR_PROPERTY_CURRENT,g.index,&now)==MDR_RESULT_OK&&now.boolean_value==g.boolean_value;});
         }else throw std::runtime_error("Unsupported setting.");
     }
-    void commit(Session& session,const std::function<bool()>& confirmed) {
-        session.commit_confirmed(confirmed);
-    }
     void execute(Session& session,const Command& command) {
         auto current=snapshot();
         if(command.operation==Operation::Setting){write_setting(session,command,current);return;}
@@ -334,31 +339,10 @@ private:
         }
         if(!current.eq_supported) throw std::runtime_error("EQ is unavailable.");
         if(command.operation==Operation::ApplyProfile||command.operation==Operation::KeepSlot||command.operation==Operation::ReadSlots){write_slots(session,command,current);return;}
-        if(command.operation!=Operation::Preset&&current.preset!=MDR_EQ_CUSTOM&&current.preset!=MDR_EQ_USER_1&&current.preset!=MDR_EQ_USER_2)throw std::runtime_error("Select Manual, Custom 1, or Custom 2 before editing.");
-        if((command.operation==Operation::Bass&&(command.value < -10||command.value > 10))||std::any_of(command.bands.begin(),command.bands.end(),[](int value){return value < -10||value > 10;}))throw std::runtime_error("EQ values must be between -10 and +10.");
-        if(command.operation==Operation::Preset) {
-            if(std::none_of(current.presets.begin(),current.presets.end(),[&](const auto& p){return p.first==static_cast<uint32_t>(command.value);})) throw std::runtime_error("Preset is not advertised by the earbuds.");
-            check(mdrHeadphonesSetEqualizerPreset(session.headphones,static_cast<uint32_t>(command.value)),"Set EQ preset");
-        } else if(command.operation==Operation::Bass) {
-            if(current.bands.size()!=5) throw std::runtime_error("Clear Bass is unavailable for this EQ layout.");
-            check(mdrHeadphonesSetEqualizerClearBass(session.headphones,command.value),"Set Clear Bass");
-        } else if(command.operation==Operation::Bands || command.operation==Operation::Reset) {
-            if(command.bands.size()!=current.bands.size()) throw std::runtime_error("EQ band count changed; refresh before editing.");
-            if(command.operation==Operation::Reset) {
-                check(mdrHeadphonesSetEqualizerPreset(session.headphones,command.preset),"Restore EQ preset");
-                check(mdrHeadphonesSetEqualizerClearBass(session.headphones,command.bass),"Restore Clear Bass");
-            }
-            check(mdrHeadphonesSetEqualizerBands(session.headphones,command.bands.data(),static_cast<uint32_t>(command.bands.size())),"Set EQ bands");
-        } else throw std::runtime_error("Unsupported setting command.");
-        commit(session,[&] {
-            MDREqualizer eq{};
-            if(mdrHeadphonesGetEqualizer(session.headphones,MDR_PROPERTY_CURRENT,&eq)!=MDR_RESULT_OK) return false;
-            if(command.operation==Operation::Preset) return eq.preset==static_cast<uint32_t>(command.value);
-            if(command.operation==Operation::Bass) return eq.clear_bass==command.value;
-            int32_t bands[10]{};uint32_t count=10;
-            if(mdrHeadphonesGetEqualizerBands(session.headphones,MDR_PROPERTY_CURRENT,bands,&count)!=MDR_RESULT_OK) return false;
-            return std::vector<int32_t>(bands,bands+count)==command.bands && (command.operation!=Operation::Reset || (eq.preset==command.preset && eq.clear_bass==command.bass));
-        });
+        if(command.operation!=Operation::Preset)throw std::runtime_error("Unsupported setting command.");
+        if(std::none_of(current.presets.begin(),current.presets.end(),[&](const auto& p){return p.first==static_cast<uint32_t>(command.value);})) throw std::runtime_error("Preset is not advertised by the earbuds.");
+        check(mdrHeadphonesSetEqualizerPreset(session.headphones,static_cast<uint32_t>(command.value)),"Set EQ preset");
+        session.commit_confirmed([&]{return current_eq(session).preset==static_cast<uint32_t>(command.value);});
     }
     static bool advertised(const Snapshot& state,uint32_t preset){return std::any_of(state.presets.begin(),state.presets.end(),[&](const auto& p){return p.first==preset;});}
     static MDREqualizer current_eq(Session& session){MDREqualizer eq{};check(mdrHeadphonesGetEqualizer(session.headphones,MDR_PROPERTY_CURRENT,&eq),"Read EQ");return eq;}
@@ -368,11 +352,15 @@ private:
         check(mdrHeadphonesSetEqualizerPreset(session.headphones,preset),"Select EQ preset");
         session.commit_confirmed([&]{return current_eq(session).preset==preset;});
     }
-    void write_curve(Session& session,const Command& command){
+    // libmdr addresses a band write to the last preset this process sent, not to the one playing, so
+    // after the phone changed the preset a write could land in another slot (0.10.6). The target is
+    // staged with the bands so the write names it.
+    void write_curve(Session& session,uint32_t preset,const Command& command){
+        check(mdrHeadphonesSetEqualizerPreset(session.headphones,preset),"Select EQ preset");
         check(mdrHeadphonesSetEqualizerBands(session.headphones,command.bands.data(),static_cast<uint32_t>(command.bands.size())),"Write EQ bands");
         check(mdrHeadphonesSetEqualizerClearBass(session.headphones,command.bass),"Write Clear Bass");
         // Success is every value reading back as written, not an acknowledged packet.
-        session.commit_confirmed([&]{return current_eq(session).clear_bass==command.bass&&current_bands(session)==command.bands;});
+        session.commit_confirmed([&]{const auto eq=current_eq(session);return eq.preset==preset&&eq.clear_bass==command.bass&&current_bands(session)==command.bands;});
     }
     void write_slots(Session& session,const Command& command,const Snapshot& current){
         if(command.operation==Operation::ReadSlots){
@@ -385,13 +373,13 @@ private:
         if(command.bands.size()!=5||std::any_of(command.bands.begin(),command.bands.end(),[](int v){return v<-10||v>10;})||command.bass<-10||command.bass>10)throw std::runtime_error("EQ values must be five bands and Clear Bass between -10 and +10.");
         if(command.operation==Operation::ApplyProfile){
             if(!advertised(current,MDR_EQ_CUSTOM))throw std::runtime_error("These earbuds don't offer a Manual EQ slot.");
-            select(session,MDR_EQ_CUSTOM);write_curve(session,command);
+            select(session,MDR_EQ_CUSTOM);write_curve(session,MDR_EQ_CUSTOM,command);
             return;
         }
         const auto slot=static_cast<uint32_t>(command.value);
         if((slot!=MDR_EQ_USER_1&&slot!=MDR_EQ_USER_2)||!advertised(current,slot))throw std::runtime_error("That earbud slot isn't available.");
         const auto playing=current_eq(session).preset;
-        try{select(session,slot);write_curve(session,command);read(session);}
+        try{select(session,slot);write_curve(session,slot,command);read(session);}
         catch(...){try{select(session,playing);}catch(...){}throw;} // never leave the listener on the slot being written
         select(session,playing);
     }
@@ -479,7 +467,9 @@ private:
                 publish([](auto& s){s.ready=false;s.pending=false;s.fresh=false;s.control=ControlState::Idle;s.windows_connected=false;s.error.clear();});
             } catch(const std::exception& error) {
                 session.reset();
-                {std::lock_guard lock(mutex_);std::erase_if(commands_,[](const auto& c){return c.operation!=Operation::Activate && c.operation!=Operation::Deactivate;});}
+                // Writes waiting behind the failure are dropped. What Windows and the app reported is not:
+                // a disconnect, sleep, resume or policy change still has to be acted on (0.10.5).
+                {std::lock_guard lock(mutex_);std::erase_if(commands_,[](const auto& c){return c.operation!=Operation::Activate && c.operation!=Operation::Deactivate && c.operation!=Operation::Suspend && c.operation!=Operation::LinkUp && c.operation!=Operation::LinkDown && c.operation!=Operation::Policy;});}
                 // The channel often isn't ready for a moment after the link comes up, so the first failures
                 // are still "opening". A refusal means something else holds the controls.
                 const auto state=refused(error.what())?ControlState::InUse:(connecting||active)&&!suspended&&retries<3?ControlState::Opening:ControlState::Unavailable;

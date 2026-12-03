@@ -4,7 +4,6 @@
 #include "controller.hpp"
 #include "widget_card.hpp"
 #include "widget_images.hpp"
-#include "native_editor.hpp"
 #include "library.hpp"
 #include "ipc.hpp"
 #include "device_store.hpp"
@@ -84,6 +83,8 @@ struct DeviceState {
     std::filesystem::path folder;
     earbud::Library library;
     bool import_requested{};
+    // Custom 1 and 2 as last read from the earbuds, and as this app last wrote them (Keep on earbuds).
+    std::array<std::optional<std::pair<std::vector<int32_t>,int>>,2> slot_seen,slot_written;
     std::string saved,sent,logged; // last written to disk, sent to the app, and logged: repeats are skipped
     std::unique_ptr<ControlSession> session; // last, so it stops before the rest goes
 };
@@ -103,7 +104,7 @@ struct WidgetProvider : winrt::implements<WidgetProvider,wp::IWidgetProvider,wp:
 
 class App {
 public:
-    HWND dispatcher{},editor{};
+    HWND dispatcher{};
     // Every paired Sony device as Windows has it, and a session for each one the app supports.
     std::vector<bandwave::PairedDevice> paired;
     std::map<std::string,std::unique_ptr<DeviceState>> devices;
@@ -128,7 +129,6 @@ public:
     HANDLE stop_pipe=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     std::thread pipe_thread;
     std::wstring pipe_name;
-    std::unique_ptr<NativeEditor> native;
     // The app (EarbudControls.UI.exe) talks to this process over a second pipe (see ipc.hpp).
     // This process stays the only Bluetooth owner and the only writer of library.json.
 
@@ -138,7 +138,7 @@ public:
     std::deque<std::string> outbox;
     HANDLE outbox_event=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     App():folder(data_folder()){}
-    ~App(){if(power_notification)UnregisterSuspendResumeNotification(power_notification);if(interface_notification)UnregisterDeviceNotification(interface_notification);for(auto [radio,notice]:radio_notifications){if(notice)UnregisterDeviceNotification(notice);CloseHandle(radio);}SetEvent(stop_pipe);if(pipe_thread.joinable())pipe_thread.join();if(link_thread.joinable())link_thread.join();CloseHandle(outbox_event);native.reset();devices.clear();if(dispatcher)DestroyWindow(dispatcher);CloseHandle(stop_pipe);}
+    ~App(){if(power_notification)UnregisterSuspendResumeNotification(power_notification);if(interface_notification)UnregisterDeviceNotification(interface_notification);for(auto [radio,notice]:radio_notifications){if(notice)UnregisterDeviceNotification(notice);CloseHandle(radio);}SetEvent(stop_pipe);if(pipe_thread.joinable())pipe_thread.join();if(link_thread.joinable())link_thread.join();CloseHandle(outbox_event);devices.clear();if(dispatcher)DestroyWindow(dispatcher);CloseHandle(stop_pipe);}
     void post(std::function<void()> fn){ {std::lock_guard lock(dispatch_mutex);tasks.push_back(std::move(fn));}PostMessageW(dispatcher,AppDispatchMessage,0,0); }
     void dispatch(){std::deque<std::function<void()>> work;{std::lock_guard lock(dispatch_mutex);work.swap(tasks);}for(auto& fn:work){try{fn();}catch(const winrt::hresult_error& e){diagnostic(winrt::to_string(e.message()));}catch(const std::exception& e){diagnostic(e.what());}}}
     void diagnostic(const std::string& text){if(!logging)return;try{auto path=folder/L"diagnostics.log";std::error_code ec;bool reset=std::filesystem::exists(path,ec)&&std::filesystem::file_size(path,ec)>5*1024*1024;std::ofstream out(path,reset?std::ios::trunc:std::ios::app);out<<checked_time(std::time(nullptr))<<" "<<text.substr(0,2048)<<"\n";}catch(...){}}
@@ -204,7 +204,7 @@ public:
         if(remembered&&!bandwave::save_index(folder,index))diagnostic("Could not save the device list.");
     }
     DeviceState* device(const std::string& address){auto found=devices.find(address);return found==devices.end()?nullptr:found->second.get();}
-    // The device the widget and the fallback editor show: the one open, or last open, in the app.
+    // The device the widget shows: the one open, or last open, in the app.
     // Until one has been opened: the first Windows has connected, else the first paired.
     DeviceState* focused(){
         if(auto* d=device(index.focused))return d;
@@ -212,12 +212,10 @@ public:
         for(auto& p:paired)if(p.profile)if(auto* d=device(p.address))return d;
         return nullptr;
     }
-    Snapshot focused_snapshot(){auto* d=focused();return d?d->session->snapshot():Snapshot{};}
     // A device's controls are wanted while something shows it: the app's Devices screen (every
-    // device), its own screen, or a widget or the fallback editor (the focused device).
+    // device), its own screen, or a widget (the focused device).
     void interest(){
         std::set<DeviceState*> shown;
-        if(editor)shown.insert(focused());
         for(auto& [id,record]:widgets)if(record.active)shown.insert(widget_target(record));
         for(auto& [address,d]:devices)d->session->interest((app_visible&&(app_screen==L"devices"||address==app_address))||shown.count(d.get())>0);
     }
@@ -263,6 +261,10 @@ public:
     }
     // The app's six main-screen EQs. One is marked when the earbuds are playing it: its Sony
     // preset is selected, or Manual holds exactly its curve.
+    // The EQ held in the Custom slot a device is playing (0 when it's on another preset or the slot is empty).
+    static uint32_t kept_playing(const earbud::Library& library,const Snapshot& s){
+        return s.preset==MDR_EQ_USER_1?library.kept[0]:s.preset==MDR_EQ_USER_2?library.kept[1]:0;
+    }
     std::vector<WidgetEq> widget_eqs(const earbud::Library& library,const Snapshot& s){
         std::vector<WidgetEq> eqs;
         for(auto id:library.main_screen()){
@@ -270,6 +272,7 @@ public:
             bool selected=false;
             if(s.fresh&&s.eq_supported){
                 if(p->kind==earbud::ProfileKind::Sony)selected=s.preset==p->preset;
+                else if(kept_playing(library,s))selected=kept_playing(library,s)==p->id;
                 else if(s.preset==MDR_EQ_CUSTOM&&s.bands.size()==5){selected=s.bass==p->clear_bass;for(size_t b=0;b<5;++b)selected=selected&&s.bands[b]==p->bands[b];}
             }
             eqs.push_back({p->id,winrt::to_string(p->name),selected});
@@ -306,7 +309,7 @@ public:
             if(state.checked&&!state.pending)save(*d,state);
             if(state.error!=d->logged){d->logged=state.error;if(!state.error.empty())diagnostic(state.error);}
         }
-        send_devices();update_widgets();refresh_editor();maybe_exit();
+        send_devices();update_widgets();maybe_exit();
     }
     void save(DeviceState& d,const Snapshot& s){
         try{JsonObject j;j.SetNamedValue(L"firmware",JsonValue::CreateStringValue(winrt::to_hstring(s.firmware)));
@@ -327,7 +330,7 @@ public:
     // a state change while the app is still starting must not close it under the app (0.10.1 did).
     bool starting=true,app_seen=false;
     void maybe_exit(){
-        if(editor||app_connected||references!=0||!(provider_started||editor_started))return;
+        if(app_connected||references!=0||!(provider_started||editor_started))return;
         if(starting&&!app_seen)return;
         for(auto& [address,d]:devices){auto s=d->session->snapshot();if(s.ready||s.pending)return;}
         PostQuitMessage(0);
@@ -356,6 +359,7 @@ public:
         if(auto id=suffix_number(verb,L"eq.profile.");id>0){
             auto const* p=library.find(static_cast<uint32_t>(id));if(!p)return; // a removed EQ is never swapped for another
             if(p->kind==earbud::ProfileKind::Sony){if(state.preset!=p->preset)controller->send({Operation::Preset,static_cast<int>(p->preset)});}
+            else if(p->id&&(library.kept[0]==p->id||library.kept[1]==p->id)){const auto slot=library.kept[0]==p->id?MDR_EQ_USER_1:MDR_EQ_USER_2;if(state.preset!=slot)controller->send({Operation::Preset,static_cast<int>(slot)});} // a kept EQ plays from its slot
             else{Command apply{Operation::ApplyProfile};apply.bands.assign(p->bands.begin(),p->bands.end());apply.bass=p->clear_bass;controller->send(std::move(apply));}
             update_widgets();return;
         }
@@ -372,13 +376,8 @@ public:
             std::error_code ec;
             if(std::filesystem::exists(ui,ec)){auto args=start_in_tray?std::wstring(L"--tray"):L"--page="+std::to_wstring(page);start_in_tray=false;ShellExecuteW(nullptr,L"open",ui.c_str(),args.c_str(),nullptr,SW_SHOWNORMAL);return;}
         }
-        if(native&&native->window){native->show(page);return;}
-        native=std::make_unique<NativeEditor>([this]{return focused_snapshot();},[this](Command command){if(auto* front=focused())front->session->send(std::move(command));},
-            [this]{editor=nullptr;interest();post([this]{if(native&&!native->window)native.reset();maybe_exit();});},
-            [this]{return logging;},[this](bool enabled){logging=index.logging=enabled;bandwave::save_index(folder,index);});
-        editor=native->window;native->show(page);interest();
+        diagnostic("The app (EarbudControls.UI.exe) is missing beside this process.");
     }
-    void refresh_editor(){if(native)native->refresh();}
     void watch_radios(){
         for(auto [radio,notice]:radio_notifications){if(notice)UnregisterDeviceNotification(notice);CloseHandle(radio);}radio_notifications.clear();
         BLUETOOTH_FIND_RADIO_PARAMS search{sizeof(search)};HANDLE radio{};
@@ -417,6 +416,7 @@ public:
     // exactly that (a Sony preset, or Manual with that curve), else Sony's own preset name.
     static winrt::hstring playing_eq(DeviceState* d,const Snapshot& s){
         if(!d||!s.eq_supported)return {};
+        if(auto const* kept=d->library.find(kept_playing(d->library,s)))return winrt::hstring(kept->name);
         for(auto& p:d->library.profiles){
             if(p.kind==earbud::ProfileKind::Sony){if(s.preset!=MDR_EQ_CUSTOM&&s.preset==p.preset)return winrt::hstring(p.name);continue;}
             if(s.preset!=MDR_EQ_CUSTOM||s.bands.size()!=5||s.bass!=p.clear_bass)continue;
@@ -523,6 +523,20 @@ public:
                 library.imported=true;dirty=true;
             }else if(!d.import_requested&&d.session->send({Operation::ReadSlots})){d.import_requested=true;}
         }
+        // The earbuds win (0.10.6, owner's call): a Custom slot changed by something else, such as Sony's
+        // phone app, updates the EQ kept there, so the app never plays or shows a curve the slot doesn't hold.
+        // Only a change in what the slot reads counts, so an edit here waiting to be kept is never undone.
+        for(size_t k=0;k<2&&library.imported&&!s.pending;++k){
+            auto curve=s.curves.find(k?MDR_EQ_USER_2:MDR_EQ_USER_1);if(curve==s.curves.end()||curve->second.first.size()!=5)continue;
+            if(d.slot_seen[k]==curve->second)continue;
+            d.slot_seen[k]=curve->second;
+            if(d.slot_written[k]==curve->second)continue; // our own write
+            auto it=std::find_if(library.profiles.begin(),library.profiles.end(),[&](auto& p){return library.kept[k]&&p.id==library.kept[k];});
+            if(it==library.profiles.end())continue;
+            std::array<int,5> bands{};for(size_t b=0;b<5;++b)bands[b]=std::clamp<int>(curve->second.first[b],-10,10);
+            const int bass=std::clamp(curve->second.second,-10,10);
+            if(it->bands!=bands||it->clear_bass!=bass){it->bands=bands;it->clear_bass=bass;it->curve_known=true;dirty=true;}
+        }
         if(dirty&&!earbud::save_library(d.folder,library))diagnostic("Could not save the EQ library.");
     }
     void app_message(const std::string& text){
@@ -589,7 +603,7 @@ public:
         else if(op==L"voice"&&(value==0||value==1))command={Operation::Voice,value};
         else if(op==L"preset"&&value>=0&&value<=255)command={Operation::Preset,value};
         else if(op==L"apply"){command={Operation::ApplyProfile};if(!curve(command)){reply(false);return;}}
-        else if(op==L"keep"&&(value==1||value==2)){command={Operation::KeepSlot,value==1?static_cast<int>(MDR_EQ_USER_1):static_cast<int>(MDR_EQ_USER_2)};if(!curve(command)){reply(false);return;}}
+        else if(op==L"keep"&&(value==1||value==2)){command={Operation::KeepSlot,value==1?static_cast<int>(MDR_EQ_USER_1):static_cast<int>(MDR_EQ_USER_2)};if(!curve(command)){reply(false);return;}target->slot_written[static_cast<size_t>(value-1)]=std::pair{command.bands,command.bass};}
         else if(op==L"setting"){command={Operation::Setting,value};command.key=winrt::to_string(message.GetNamedString(L"key",L""));}
         else if(op==L"power_off")command={Operation::PowerOff};
         else{reply(false);return;}
@@ -685,7 +699,9 @@ struct ProviderFactory:winrt::implements<ProviderFactory,IClassFactory>{
 };
 
 int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int){
-    bool provider=wcsstr(arguments,L"--provider")||wcsstr(arguments,L"-Embedding");
+    // --attach: started by the app, which is already running and only needs this process back (0.10.5).
+    const bool attach=wcsstr(arguments,L"--attach")!=nullptr;
+    bool provider=attach||wcsstr(arguments,L"--provider")||wcsstr(arguments,L"-Embedding");
     bool startup=false;
     try{
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -708,10 +724,10 @@ int WINAPI wWinMain(HINSTANCE,HINSTANCE,PWSTR arguments,int){
 #ifdef BANDWAVE_DEV_FAKES
             if(auto* fake=wcsstr(arguments,L"--fake-devices=")){std::wstring name(fake+15);name=name.substr(0,name.find(L' '));app.fake_scenario=winrt::to_string(name);}
 #endif
-            app.init(!provider);app.start_pipe(descriptor);
+            app.init(!provider);app.editor_started=app.editor_started||attach;app.start_pipe(descriptor); // attached: it may end once the app has gone, like one that opened the app itself
             auto factory=winrt::make<ProviderFactory>(app);DWORD cookie{};
             winrt::check_hresult(CoRegisterClassObject(ProviderClsid,factory.get(),CLSCTX_LOCAL_SERVER,REGCLS_MULTIPLEUSE,&cookie));
-            MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){if(app.editor&&IsDialogMessageW(app.editor,&msg))continue;TranslateMessage(&msg);DispatchMessageW(&msg);}
+            MSG msg{};while(GetMessageW(&msg,nullptr,0,0)>0){TranslateMessage(&msg);DispatchMessageW(&msg);}
             CoRevokeClassObject(cookie);
         }
         LocalFree(descriptor);CloseHandle(mutex);return 0;

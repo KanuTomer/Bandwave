@@ -52,7 +52,6 @@
 #include "link.hpp"
 #include "updates.hpp"
 #include "spectrum.hpp"
-#include "wave_brush.hpp"
 #include "stage_chain.hpp"
 #include "editor_chain.hpp"
 
@@ -91,6 +90,12 @@ static int initial_width = 1280, initial_height = 800;
 static fs::path review_timeline;
 static double review_time = 30;
 static bool review_sequence = false, review_motion = false, review_wave_motion=false, stage_bench=false, readme_shots=false; // readme_shots: the README's screenshots, with demo music (development only). stage_bench: 25 s of the stage with demo music and GPU timers (development only)
+// Where problems are noted. An installed copy can't write beside its exe (0.10.5: nothing was ever
+// logged there), so they go with the app's data. Review renders keep theirs beside the build.
+static fs::path error_log() {
+    if (!render_review) try { const auto folder = earbud::data_folder(); std::error_code ec; fs::create_directories(folder, ec); return folder / L"dusk-errors.log"; } catch (...) {}
+    return directory / L"dusk-errors.log";
+}
 
 static Color rgba(unsigned rgb, double alpha = 1) {
     return Color{static_cast<uint8_t>(std::clamp(alpha, 0.0, 1.0) * 255 + .5), static_cast<uint8_t>(rgb >> 16), static_cast<uint8_t>(rgb >> 8), static_cast<uint8_t>(rgb)};
@@ -136,36 +141,6 @@ static double field_offset(dusk::Noise noise, dusk::Curve const& curve, int line
 }
 static double field_alpha(dusk::Noise noise) { return noise == dusk::Noise::Ambient ? .46 : noise == dusk::Noise::Off ? .05 : .34; }
 
-// A soft glow, with stops along a Gaussian-like falloff so no edge shows.
-struct Glow {
-    static inline const auto falloff=[] {std::array<std::pair<double,double>,65> result{};for(size_t i=0;i<result.size();++i){double r=double(i)/64;result[i]={r,(std::exp(-5*r*r)-std::exp(-5.0))/(1-std::exp(-5.0))};}return result;}();
-    std::vector<GradientStop> stops;
-    RadialGradientBrush fill{nullptr};
-    unsigned previous_rgb=0;int previous_alpha=-1;
-    Shapes::Rectangle rectangle{nullptr};
-    void attach(Shapes::Rectangle const& target) {
-        fill = RadialGradientBrush();
-        for (auto [offset, _] : falloff) {
-            GradientStop stop;
-            stop.Offset(offset);
-            fill.GradientStops().Append(stop);
-            stops.push_back(stop);
-        }
-        target.Fill(fill);
-        rectangle = target;
-    }
-    void color(unsigned rgb, double alpha) {
-        const int quantised=static_cast<int>(std::clamp(alpha,0.0,1.0)*255+.5);
-        if(rgb==previous_rgb&&quantised==previous_alpha)return;
-        previous_rgb=rgb;previous_alpha=quantised;
-        for (size_t i = 0; i < stops.size(); ++i) stops[i].Color(rgba(rgb, alpha * falloff[i].second));
-        // WinUI 1.7's radial brush can retain its composition gradient when
-        // only a stop's Color changes. Notify the stop collection as well;
-        // preserve the brush/root instead of replacing the whole background.
-        if(!stops.empty())fill.GradientStops().SetAt(0,stops[0]);
-    }
-};
-
 // A highlight that slides between the buttons of a group, instead of each one just switching.
 struct Pill {
     Border border{nullptr};
@@ -197,12 +172,10 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
     double last_tick = 0; // milliseconds, from precise_ms()
     double frame_seconds=.016;
     std::array<double, dusk::kBands> pulse{};
-    Glow light;
-    winrt::com_ptr<WaveBrush> curve_brush; // the EQ editor's curve glow
     StageChain stage; // the main stage's lines and glow
     EditorChain editor_chain; // the EQ editor's spectrum, curve fill and compare afterimage
     std::array<float, dusk::kFine> fine_shown{}; double ghost_t = 0;
-    dusk::WaveFrame curve_frame;std::vector<Point> curve_cache;bool curve_glow_stale=true;
+    std::vector<Point> curve_cache;
     dusk::WaveFrame wave_frame;uint64_t line_sequence=0;
     bool closing=false;
     double glow_level=0;bool music_playing=false;
@@ -229,9 +202,6 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
     std::vector<Border> guide_dots;
     std::vector<dusk::Curve> saved_cache,draft_cache;
     double phase = 0;
-    int dither_width=0,dither_height=0;
-    bool light_allowed=true;
-    CompositeTransform dither_transform;
     Dispatching::DispatcherQueueTimer timer{nullptr};
     double blend = 1;
     struct FieldLine { std::vector<float> from, to, now; double from_alpha{}, to_alpha{}, alpha{}; };
@@ -269,7 +239,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
 
     void OnLaunched(LaunchActivatedEventArgs const&) {
         UnhandledException([](auto&&, UnhandledExceptionEventArgs const& args) {
-            std::ofstream(directory / L"dusk-errors.log", std::ios::app) << "Unhandled: " << to_string(args.Message()) << '\n';
+            std::ofstream(error_log(), std::ios::app) << "Unhandled: " << to_string(args.Message()) << '\n';
         });
         try {
             Resources().MergedDictionaries().Append(XamlControlsResources());
@@ -317,7 +287,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             navigate(render_review ? L"Main" : L"Devices"); // the app opens on Devices
             if (!high_contrast) root.Background(brush(kBase)); // set once: replacing it repaints the whole window
             apply_light();
-            root.SizeChanged([this](auto&&, auto&&) { build_dither();layout_banks(); draw_curve(); layout_library(false); });
+            root.SizeChanged([this](auto&&, auto&&) { layout_banks(); draw_curve(); layout_library(false); });
             get<Grid>(L"Stage").SizeChanged([this](auto&&, auto&&) { draw_field(); });
             get<Canvas>(L"CurveCanvas").SizeChanged([this](auto&&, auto&&) { draw_curve(); });
             for (auto name : {L"NoiseHost", L"BankHost", L"EqBankHost"}) get<FrameworkElement>(name).SizeChanged([this](auto&&, auto&&) { sync_pills(false); });
@@ -391,7 +361,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
                 if (quitting || !earbud::updates::load_settings().tray) return;
                 args.Cancel(true); to_tray();
             });
-            window.Closed([this](auto&&, auto&&) { closing=true;save_profile();remove_tray();timer.Stop();unpace(); spectrum.stop();if(profile_motion){auto folder=directory.parent_path().parent_path()/L"review"/L"live-motion";fs::create_directories(folder);std::ofstream out(folder/L"costs.csv");out<<"operation,milliseconds\n";for(auto const& sample:costs)out<<sample.name<<','<<sample.ms<<'\n';} });
+            window.Closed([this](auto&&, auto&&) { closing=true;flush_library();if(link)link->drain(400);save_profile();remove_tray();timer.Stop();unpace(); spectrum.stop();if(profile_motion){auto folder=directory.parent_path().parent_path()/L"review"/L"live-motion";fs::create_directories(folder);std::ofstream out(folder/L"costs.csv");out<<"operation,milliseconds\n";for(auto const& sample:costs)out<<sample.name<<','<<sample.ms<<'\n';} });
             if (start_in_tray) add_tray(); // opened at sign-in: only the tray icon until it's clicked
             else window.Activate();
             load_profile();
@@ -407,10 +377,10 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             }
             listen(!start_in_tray);
         } catch (hresult_error const& e) {
-            std::ofstream(directory / L"dusk-errors.log") << "Startup: " << to_string(e.message()) << '\n';
+            std::ofstream(error_log()) << "Startup: " << to_string(e.message()) << '\n';
             Exit();
         } catch (std::exception const& e) {
-            std::ofstream(directory / L"dusk-errors.log") << "Startup: " << e.what() << '\n';
+            std::ofstream(error_log()) << "Startup: " << e.what() << '\n';
             Exit();
         }
     }
@@ -493,8 +463,6 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             root.Background(Application::Current().Resources().Lookup(box_value(L"ApplicationPageBackgroundThemeBrush")).as<Brush>());
         }
     }
-    void layout_light(){show(L"Haze",false);}
-    void build_dither(){CostScope cost{"build_dither"};}
     uint64_t last_noise = 0, last_voice = 0, last_ambient = 0;
     void set_noise(dusk::Noise noise, bool from_device = false) {
         const bool changed = noise != model.noise;
@@ -650,7 +618,6 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         const bool glowing = glow_level != (music_playing ? 1.0 : 0.0);
         if (glowing) glow_level = music_playing ? std::min(1.0, glow_level + interval / 500) : std::max(0.0, glow_level - interval / 1200);
         if(stage_on())apply_light();
-        if(page==L"Eq")apply_curve_glow();
         if (reshaping) {
             eq_blend = std::min(1.0, eq_blend + interval / 420);
             const double t = ease(eq_blend);
@@ -701,7 +668,6 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
     }
     void apply_light() {
         CostScope cost{"apply_light"};
-        show(L"Haze",false);
         // No glow at all in silence; it fades in with the music and out after it.
         const bool visible=stage_on()&&!high_contrast&&glow_level>0;
         if(!visible){stage.set_colour(rgba(0,0));return;} // the next stage frame draws without glow
@@ -845,7 +811,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
     void draw_curve() {
         CostScope cost{"draw_curve"};
         auto canvas = get<Canvas>(L"CurveCanvas");
-        if(!guide&&!model.current().curve_known){eq_core=nullptr;apply_curve_glow();canvas.Children().Clear();TextBlock note;note.Text(L"Connect your earbuds to see this preset's curve");note.FontSize(14);Canvas::SetTop(note,40);Canvas::SetLeft(note,32);canvas.Children().Append(note);return;}
+        if(!guide&&!model.current().curve_known){eq_core=nullptr;canvas.Children().Clear();TextBlock note;note.Text(L"Connect your earbuds to see this preset's curve");note.FontSize(14);Canvas::SetTop(note,40);Canvas::SetLeft(note,32);canvas.Children().Append(note);return;}
         const double w = canvas.ActualWidth(), h = canvas.ActualHeight();
         if (w < 10 || h < 60) return;
         bool rebuild=!eq_core||plot_width!=w||plot_height!=h;
@@ -869,7 +835,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         }
         auto points=curve_points(eq_shown,plot.width,plot.top(),plot.travel());for(auto& point:points)point.X+=32;
         eq_core.Data(smooth(points)); eq_core.Opacity(high_contrast ? 1 : 0);
-        curve_cache=points;curve_glow_stale=true;apply_curve_glow();layout_bass();draw_editor();
+        curve_cache=points;layout_bass();draw_editor();
         for(size_t i=0;i<5;++i){Canvas::SetLeft(eq_handles[i],points[i+1].X-5);Canvas::SetTop(eq_handles[i],points[i+1].Y-5);}
     }
     // The Clear Bass column: a zero line, a glow from 0 to the level, and a pill-shaped knob, on the
@@ -949,27 +915,6 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             }
         }
         return out;
-    }
-    // The editor and Find your EQ curve get the same neon as the Home lines: off in silence,
-    // fading with the music, in the current colour. The glow stops where the stroke does.
-    void apply_curve_glow() {
-        if (!root || !root.XamlRoot()) return;
-        auto glow = get<Shapes::Rectangle>(L"CurveGlow");
-        // The curve's glow is now drawn by the editor's swap chain (editor_chain.hpp), dithered.
-        const bool visible = false;
-        glow.Visibility(visible ? Visibility::Visible : Visibility::Collapsed);
-        if (!visible) { curve_glow_stale = true; return; }
-        if (!curve_brush) { curve_brush = winrt::make_self<WaveBrush>(); curve_brush->initialise(Hosting::ElementCompositionPreview::GetElementVisual(root).Compositor()); glow.Fill(curve_brush.as<Brush>()); }
-        if (curve_glow_stale) {
-            CostScope cost{"curve_glow"};
-            auto line = sample_curve(curve_cache);
-            for (auto& point : line) { point.x += 12; point.y += 12; } // CurveGlow fills CurveArea; the canvas sits 12 inside
-            curve_frame.open_ends = true; // the glow ends with the stroke and rounds off around its ends
-            curve_frame.sequence++; curve_frame.width = plot_width + 24; curve_frame.height = plot_height + 24; curve_frame.dpi = root.XamlRoot().RasterizationScale();
-            curve_frame.lines[0] = line; curve_frame.count = 1; // one shape
-            curve_brush->draw(curve_frame); curve_glow_stale = false;
-        }
-        curve_brush->set_colour(rgba(dusk::spectrum_color(phase), ease(glow_level) * .28), false); // see kNoColourEasing
     }
     static PathGeometry mini_geometry(dusk::Curve const& curve, double amount) {
         const auto y = [&](int value) { return static_cast<float>(17 - value * 1.4 * amount); };
@@ -2193,7 +2138,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
                     preview_shown = true;
                     for (auto const& child : get<Grid>(L"MainPage").Children())
                         if (auto element = child.try_as<FrameworkElement>(); element && element.Name() != L"Stage" && element.Name() != L"WaveChain") { preview_hidden.emplace_back(element, element.Opacity()); element.Opacity(0); }
-                    get<UIElement>(L"MainPage").IsHitTestVisible(false); show(L"MainPage", true); root.UpdateLayout(); draw_field(); layout_light(); apply_light(); wake();
+                    get<UIElement>(L"MainPage").IsHitTestVisible(false); show(L"MainPage", true); root.UpdateLayout(); draw_field(); apply_light(); wake();
                 }
                 fade(wave, 1, kPreviewIn, 0);
             });
@@ -2280,21 +2225,20 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         Grid row;
         const bool headphones = d.form == L"headphones";
         const std::vector<int> order = headphones ? std::vector<int>{0} : std::vector<int>{0, 2, 1}; // left, case, right
-        // As on the device screen, the earbuds' columns are wider than the case's, so "Not connected" fits.
+        // As on the device screen, the earbuds' columns are wider than the case's.
         for (size_t i = 0; i < order.size(); ++i) { ColumnDefinition c; c.Width(i == 1 ? GridLengthHelper::FromPixels(56) : GridLengthHelper::FromValueAndType(1, GridUnitType::Star)); row.ColumnDefinitions().Append(c); }
         for (size_t i = 0; i < order.size(); ++i) {
             const int slot = order[i], value = d.batteries[static_cast<size_t>(slot)];
             const bool known = value > 0 && value <= 100, bud = slot != 2, away = d.connected && d.ready && bud && !headphones && !known;
             StackPanel cell; cell.Spacing(3); cell.HorizontalAlignment(HorizontalAlignment::Center);
             TextBlock number; number.HorizontalAlignment(HorizontalAlignment::Center);
-            if (away) { number.Text(L"Not connected"); number.FontSize(12); number.Height(32); number.Padding(ThicknessHelper::FromLengths(0, 9, 0, 0)); number.Foreground(theme_brush(L"SoftText")); }
-            else { number.Text(known ? std::to_wstring(value) : L"—"); number.FontFamily(FontFamily(L"Segoe UI Variable Display")); number.FontWeight(Windows::UI::Text::FontWeights::Light()); number.FontSize(28); number.Height(32); }
+            { number.Text(known ? std::to_wstring(value) : L"—"); number.FontFamily(FontFamily(L"Segoe UI Variable Display")); number.FontWeight(Windows::UI::Text::FontWeights::Light()); number.FontSize(28); number.Height(32); }
             Grid bar; bar.Width(52); bar.Height(3); bar.HorizontalAlignment(HorizontalAlignment::Center);
             Border track; track.Background(brush(0xFFFFFF, .2)); track.CornerRadius(CornerRadiusHelper::FromUniformRadius(1.5));
             Border level; level.Width(known ? 52.0 * value / 100 : 0); level.HorizontalAlignment(HorizontalAlignment::Left); level.Background(brush(0xF2F2F2)); level.CornerRadius(CornerRadiusHelper::FromUniformRadius(1.5));
             bar.Children().Append(track); bar.Children().Append(level);
             cell.Children().Append(number); cell.Children().Append(bar);
-            if (!headphones) cell.Children().Append(battery_icon(slot == 0 ? 0 : slot == 2 ? 1 : 2, .75));
+            if (!headphones) cell.Children().Append(battery_icon(slot == 0 ? 0 : slot == 2 ? 1 : 2, away ? .4 : .75)); // an earbud that isn't connected: a dash and a dimmed glyph (0.10.6)
             static constexpr const wchar_t* names[]{L"Left earbud", L"Right earbud", L"Case"};
             Automation::AutomationProperties::SetName(cell, std::wstring(headphones ? L"Battery" : names[slot]) + (known ? L" " + std::to_wstring(value) + L" percent" : away ? L", not connected" : L", unknown"));
             Grid::SetColumn(cell, static_cast<int>(i)); row.Children().Append(cell);
@@ -2406,9 +2350,10 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
     // Shows another device: its own EQs (as last left here, else from its library), then its latest report.
     void switch_device(std::string const& address) {
         if (address == device_address) return;
-        if (!device_address.empty()) models[device_address] = model;
+        if (!device_address.empty()) { flush_library(); models[device_address] = model; } // its last changes go to it, not to the next device
         device_address = address;
         owner_ready = owner_library = false; pending_library.reset(); sent_library = {}; pushed_key.clear(); written_slots = {}; generation = 0; last_seen = 0; history.clear();
+        heard_request = heard_retries = keep_retries = 0; keep_requests = {}; keep_inflight = {}; keep_dirty = false;
         if (auto kept = models.find(address); kept != models.end()) model = kept->second;
         else {
             auto saved = earbud::load_library(bandwave::device_folder(earbud::data_folder(), address));
@@ -2487,8 +2432,6 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         root.UpdateLayout();
         sync_pills(false);
         if (page == L"Settings") layout_settings();
-        layout_light();
-        apply_curve_glow();
         if ((page == L"Main" || devices) && timer && animations) wake();
     }
     void open_editor() {
@@ -2769,11 +2712,40 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         if (model.selected >= model.profiles.size()) return {pushed_key, [] {}};
         auto const& p = model.current();
         if (p.factory) { auto preset = static_cast<int>(p.preset); return {"p:" + std::to_string(preset), [this, preset] { send_command(L"preset", preset); }}; }
-        auto c = p.saved; return {curve_key(c), [this, c] { send_command(L"apply", 0, c); }};
+        auto c = p.saved;
+        // An EQ kept in Custom 1 or 2 plays from its slot once the slot holds it, leaving Manual as it is (0.10.6).
+        // A slot this session hasn't written yet is trusted to hold its EQ unless a write is due.
+        const bool writing = keep_dirty || (keep_timer && keep_timer.IsRunning()) || (library_timer && library_timer.IsRunning());
+        if (const int k = model.kept_slot(model.selected); k >= 0 && !keep_inflight[k] && (written_slots[k] ? *written_slots[k] == c : !writing)) {
+            const int slot = MDR_USER_1 + k; return {"p:" + std::to_string(slot), [this, slot] { send_command(L"preset", slot); }};
+        }
+        return {curve_key(c), [this, c] { send_command(L"apply", 0, c); }};
     }
     void push_heard() { if (link && owner_ready && heard().first != pushed_key && push_timer && !push_timer.IsRunning()) push_timer.Start(); }
     uint64_t last_push = 0;
-    void send_heard() { if (!owner_ready) return; auto [key, send] = heard(); if (key == pushed_key) return; pushed_key = key; last_push = GetTickCount64(); send(); }
+    void send_heard() { if (!owner_ready) return; auto [key, send] = heard(); if (key == pushed_key) return; pushed_key = key; last_push = GetTickCount64(); send(); heard_request = request_id; }
+    // The owner's answer to a command. One it refused is sent again a few times (0.10.5): until then a
+    // refused EQ left the app showing one EQ while the earbuds played another, and a refused slot
+    // write was never made.
+    int heard_request = 0, heard_retries = 0, keep_retries = 0; std::array<int, 2> keep_requests{};
+    void command_result(int id, std::string const& address, bool accepted) {
+        if (!id || address != device_address) return;
+        if (id == heard_request) {
+            heard_request = 0;
+            if (accepted) heard_retries = 0;
+            else if (heard_retries++ < 5) { pushed_key.clear(); push_heard(); }
+        }
+        for (size_t k = 0; k < 2; ++k) if (id == keep_requests[k]) {
+            keep_requests[k] = 0;
+            if (accepted) keep_retries = 0;
+            else { written_slots[k].reset(); keep_inflight[k] = false; if (keep_retries++ < 5 && keep_timer) { keep_timer.Stop(); keep_timer.Start(); } }
+        }
+    }
+    // Sends at once what was waiting on a timer: before another device is shown, and as the window closes.
+    void flush_library() {
+        if (library_timer && library_timer.IsRunning()) { library_timer.Stop(); send_library(); }
+        if (keep_timer && keep_timer.IsRunning()) { keep_timer.Stop(); send_keeps(); }
+    }
     void queue_library() { if (link && owner_library && library_timer && !library_timer.IsRunning()) library_timer.Start(); }
     void send_library() {
         auto next = dusk::to_library(model, library_imported);
@@ -2788,7 +2760,11 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         pending_library = next; sent_library = std::move(next);
     }
     std::array<std::optional<dusk::Curve>, 2> written_slots{};
+    // A slot write counts once the earbuds have settled after it. One cut short by a dropped
+    // connection, or due while there is none, is made when the connection is back (0.10.5).
+    std::array<bool, 2> keep_inflight{}; bool keep_dirty = false; uint64_t keep_sent = 0;
     void send_keeps() {
+        if (!link || !owner_ready) { keep_dirty = true; return; }
         for (size_t k = 0; k < 2; ++k) {
             auto const* p = sent_library.find(sent_library.kept[k]);
             if (!p) continue;
@@ -2796,7 +2772,15 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             if (written_slots[k] == c) continue;
             written_slots[k] = c;
             send_command(L"keep", static_cast<int>(k + 1), c);
+            keep_requests[k] = request_id; keep_inflight[k] = true; keep_sent = GetTickCount64();
         }
+    }
+    void confirm_keeps(bool connected, bool settled) {
+        if (keep_inflight[0] || keep_inflight[1]) {
+            if (!connected) { for (size_t k = 0; k < 2; ++k) if (keep_inflight[k]) { written_slots[k].reset(); keep_inflight[k] = false; keep_dirty = true; } }
+            else if (settled && GetTickCount64() - keep_sent > 300) { keep_inflight = {}; push_heard(); } // not a report from before the write was asked for; a kept EQ now plays from its slot
+        }
+        if (keep_dirty && owner_ready && owner_library && keep_timer) { keep_dirty = false; keep_timer.Stop(); keep_timer.Start(); }
     }
     // Sound modes, the six EQs, the library and the editor all rest while there's no connection
     // (the library too since 0.8.0, owner's call: while disconnected, Sony's phone app can change
@@ -2847,10 +2831,10 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         const bool bud = name != std::wstring(L"BatteryCase");
         const bool away = connected && bud && !known;
         auto text = get<TextBlock>((std::wstring(name) + L"Text").c_str());
-        text.Text(known ? std::to_wstring(percent) : away ? L"Not connected" : L"—");
-        text.FontSize(away ? 12 : 32);
+        text.Text(known ? std::to_wstring(percent) : L"—"); // an earbud that isn't connected shows a dash, dimmed below (0.10.6)
+        text.FontSize(32);
         text.Height(43); text.TextAlignment(TextAlignment::Center); text.VerticalAlignment(VerticalAlignment::Center);
-        text.Padding(ThicknessHelper::FromLengths(0, away ? 14 : 0, 0, 0));
+        text.Padding(ThicknessHelper::FromLengths(0, 0, 0, 0));
         get<FrameworkElement>((std::wstring(name) + L"Bar").c_str()).Width(known ? 72.0 * percent / 100 : 0);
         auto panel = get<FrameworkElement>(name);
         panel.Opacity(known && connected ? 1 : .55); // dimmed readings are the last known ones
@@ -2863,6 +2847,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         const std::wstring type{m.GetNamedString(L"type", L"")};
         if (type == L"show") { from_tray(); return; }
         if (type == L"devices") { read_devices(m); return; }
+        if (type == L"result") { command_result(static_cast<int>(m.GetNamedNumber(L"id", 0)), to_string(m.GetNamedString(L"address", L"")), m.GetNamedBoolean(L"accepted", true)); return; }
         if (type != L"snapshot") return;
         // Every device's latest report is kept, so opening a device shows it at once.
         const auto reported = to_string(m.GetNamedString(L"address", L""));
@@ -2913,6 +2898,7 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
         // What the earbuds are playing becomes the selection, without echoing it back to them.
         const bool was_ready = owner_ready;
         owner_ready = ready;
+        confirm_keeps(m.GetNamedBoolean(L"ready", false), ready && !m.GetNamedBoolean(L"pending", false));
         // Skipped while our own change is still being written, so the selection never snaps back.
         const bool settling = m.GetNamedBoolean(L"pending", false) || GetTickCount64() - last_push < 1500 || (push_timer && push_timer.IsRunning());
         if (ready && !settling && m.GetNamedBoolean(L"eq_supported", false) && !guide && !comparing && page != L"Eq") {
@@ -2921,16 +2907,20 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             dusk::Curve playing{};
             if (bands.Size() == 5) for (uint32_t b = 0; b < 5; ++b) playing[b] = static_cast<int>(bands.GetNumberAt(b));
             playing[5] = static_cast<int>(m.GetNamedNumber(L"bass", 0));
+            // A Custom slot playing shows what it holds; the owner copies a changed slot into its EQ (earbuds win).
+            if ((preset == MDR_USER_1 || preset == MDR_USER_1 + 1) && bands.Size() == 5 && !keep_inflight[preset - MDR_USER_1]) written_slots[preset - MDR_USER_1] = playing;
             std::optional<size_t> match;
             for (size_t i = 0; i < model.profiles.size() && !match; ++i) {
                 auto const& p = model.profiles[i];
-                if (preset == MDR_MANUAL ? (!p.factory && p.saved == playing) : (p.factory && p.preset == preset)) match = i;
+                if (preset == MDR_USER_1 || preset == MDR_USER_1 + 1) { if (model.kept[preset - MDR_USER_1] == p.id) match = i; }
+                else if (preset == MDR_MANUAL ? (!p.factory && p.saved == playing) : (p.factory && p.preset == preset)) match = i;
             }
             pushed_key = preset == MDR_MANUAL ? curve_key(playing) : "p:" + std::to_string(preset);
             if (match && *match != model.selected) { model.select(*match); refresh_tiles(); sync_pills(was_ready); retarget(); }
         }
     }
     static constexpr unsigned MDR_MANUAL = 24; // the earbuds' Manual slot: the app's live EQ
+    static constexpr unsigned MDR_USER_1 = 25; // Custom 1; Custom 2 is 26
 
     // ---------- Updates ----------
     std::optional<earbud::updates::Release> available;
@@ -3263,9 +3253,9 @@ struct DuskApp : ApplicationT<DuskApp, Markup::IXamlMetadataProvider> {
             }
             std::ofstream(folder / (filename + L".txt")) << "PASS: native XAML offscreen export; " << initial_width << "x" << initial_height << "; "<<count<<" frames. Native mask brush captured; this is not an on-screen frame-pacing measurement. Not a live design approval.\n";
         } catch (hresult_error const& e) {
-            std::ofstream(directory / L"dusk-errors.log") << "Export: " << to_string(e.message()) << '\n';
+            std::ofstream(error_log()) << "Export: " << to_string(e.message()) << '\n';
         } catch (std::exception const& e) {
-            std::ofstream(directory / L"dusk-errors.log") << "Export: " << e.what() << '\n';
+            std::ofstream(error_log()) << "Export: " << e.what() << '\n';
         }
         if (window) window.Close();
         Exit();
@@ -3319,10 +3309,10 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR command, int) {
         }
         Application::Start([](auto&&) { make<DuskApp>(); });
     } catch (hresult_error const& e) {
-        std::ofstream(directory / L"dusk-errors.log") << "HRESULT 0x" << std::hex << static_cast<uint32_t>(e.code().value) << ": " << to_string(e.message()) << '\n';
+        std::ofstream(error_log()) << "HRESULT 0x" << std::hex << static_cast<uint32_t>(e.code().value) << ": " << to_string(e.message()) << '\n';
         result = 1;
     } catch (std::exception const& e) {
-        std::ofstream(directory / L"dusk-errors.log") << e.what() << '\n';
+        std::ofstream(error_log()) << e.what() << '\n';
         result = 1;
     }
     if (bootstrapped) MddBootstrapShutdown();

@@ -85,7 +85,7 @@ widget again from Win + W afterwards.
 1. Turn on **Developer Mode** in Windows Settings > System > For developers. Windows only shows
    widgets from apps outside the Microsoft Store when it's on.
 2. Pair your Sony earbuds in Windows Bluetooth settings.
-3. Download **EarbudControls-Setup-0.10.4.exe** from
+3. Download **EarbudControls-Setup-0.10.7.exe** from
    [Releases](https://github.com/KanuTomer/Bandwave/releases) and run it. It installs the
    app and the widget together.
 4. Open **Bandwave** from Start. To add the widget, open Win + W, choose Add widgets, then
